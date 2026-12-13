@@ -1,0 +1,4 @@
+1. Hashing
+2. Baseline
+3. Monitoring
+4. Report
