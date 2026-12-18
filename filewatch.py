@@ -1,5 +1,10 @@
 """
-FileWatch - Week 1: File hashing with a JSON hash database.
+FileWatch - File Integrity Monitor (Week 1 + Week 2)
+
+Commands:
+  hash      Print hashes of all files in a folder
+  baseline  Save a baseline snapshot (hashes, sizes, times) to baseline.json
+  check     Compare the folder with the baseline and report changes
 
 LEGAL NOTE: Only use this tool on folders you own or have
 written permission to monitor.
@@ -8,10 +13,11 @@ import argparse
 import hashlib
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
-CHUNK_SIZE = 4096          # read files in 4 KB chunks to keep memory low
-HASH_DB = "hashes.json"    # where saved hashes are stored
+CHUNK_SIZE = 4096
+BASELINE_FILE = "baseline.json"
 
 ALGORITHMS = {
     "sha256": hashlib.sha256,
@@ -23,7 +29,7 @@ def hash_file(path, algorithm="sha256"):
     """Return the hex hash of a file, or None if it cannot be read."""
     hasher = ALGORITHMS[algorithm]()
     try:
-        with open(path, "rb") as f:  # binary mode works for any file type
+        with open(path, "rb") as f:
             while chunk := f.read(CHUNK_SIZE):
                 hasher.update(chunk)
     except FileNotFoundError:
@@ -38,113 +44,188 @@ def hash_file(path, algorithm="sha256"):
     return hasher.hexdigest()
 
 
-def hash_folder(folder, algorithm="sha256"):
-    """Return a {filename: hash} dictionary for all files in a folder."""
+def build_snapshot(folder, algorithm="sha256"):
+    """
+    Walk a folder (including subfolders) and return a dictionary:
+        {relative_path: {"hash": ..., "size": ..., "mtime": ...}}
+    Relative paths are used so the baseline still works if the folder moves.
+    Returns None if the folder does not exist.
+    """
     folder = Path(folder)
     if not folder.is_dir():
         print(f"[ERROR] Folder not found: {folder}", file=sys.stderr)
-        return {}
+        return None
 
-    results = {}
-    for path in sorted(folder.iterdir()):
-        if path.is_file():
-            results[path.name] = hash_file(path, algorithm)
-    return results
+    snapshot = {}
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file():
+            continue
+        digest = hash_file(path, algorithm)
+        if digest is None:  # unreadable file: skip it (error already printed)
+            continue
+        stat = path.stat()
+        rel = path.relative_to(folder).as_posix()
+        snapshot[rel] = {
+            "hash": digest,
+            "size": stat.st_size,
+            "mtime": stat.st_mtime,
+        }
+    return snapshot
 
 
-def save_hashes(hashes, folder, algorithm, db_path=HASH_DB):
-    """Save hashes to a JSON file."""
-    data = {"algorithm": algorithm, "folder": str(folder), "hashes": hashes}
+def save_baseline(snapshot, algorithm, baseline_path=BASELINE_FILE):
+    """Save a snapshot to a JSON baseline file."""
+    data = {
+        "algorithm": algorithm,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "files": snapshot,
+    }
     try:
-        with open(db_path, "w", encoding="utf-8") as f:
+        with open(baseline_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except OSError as e:
-        print(f"[ERROR] Could not write {db_path}: {e}", file=sys.stderr)
+        print(f"[ERROR] Could not write {baseline_path}: {e}", file=sys.stderr)
         return False
     return True
 
 
-def load_hashes(db_path=HASH_DB):
-    """Load saved hashes from JSON. Return None if unavailable."""
+def load_baseline(baseline_path=BASELINE_FILE):
+    """Load a baseline from JSON. Returns None if it is missing or invalid."""
     try:
-        with open(db_path, "r", encoding="utf-8") as f:
+        with open(baseline_path, "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
-        print(f"[ERROR] {db_path} not found. Run with --save first.", file=sys.stderr)
+        print(f"[ERROR] {baseline_path} not found. Run 'baseline' first.",
+              file=sys.stderr)
     except json.JSONDecodeError:
-        print(f"[ERROR] {db_path} is not valid JSON.", file=sys.stderr)
+        print(f"[ERROR] {baseline_path} is not valid JSON.", file=sys.stderr)
     return None
 
 
-def print_hashes(results):
-    for name, digest in results.items():
-        print(f"{name:<18} {digest if digest else 'UNREADABLE'}")
+def compare_snapshots(old, new):
+    """Compare two snapshots using set operations on their paths."""
+    old_paths, new_paths = set(old), set(new)
+    added = sorted(new_paths - old_paths)
+    deleted = sorted(old_paths - new_paths)
+    modified = sorted(
+        p for p in old_paths & new_paths if old[p]["hash"] != new[p]["hash"]
+    )
+    return {"added": added, "modified": modified, "deleted": deleted}
 
 
-def check_integrity(saved, current):
-    """Compare saved hashes with current ones. Return number of changes."""
-    changes = 0
-    print("=" * 20, "INTEGRITY REPORT", "=" * 20)
-    for name in sorted(set(saved) | set(current)):
-        if name not in saved:
-            status = "NEW"
-        elif name not in current:
-            status = "DELETED"
-        elif current[name] is None:
-            status = "UNREADABLE"
-        elif saved[name] != current[name]:
-            status = "MODIFIED"
-        else:
-            status = "UNCHANGED"
+def _fmt_time(timestamp):
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
-        if status != "UNCHANGED":
-            changes += 1
-        print(f"[{status}]".ljust(13), name)
-        if status == "MODIFIED":
-            print(f"    old: {saved[name]}")
-            print(f"    new: {current[name]}")
-    print("=" * 58)
-    print(f"Changes found: {changes}")
-    return changes
+
+def print_report(changes, old, new):
+    """Print added, modified and deleted files in separate sections."""
+    print("=" * 22, "INTEGRITY REPORT", "=" * 22)
+
+    print(f"\nADDED ({len(changes['added'])})")
+    for p in changes["added"]:
+        info = new[p]
+        print(f"  + {p}  (size {info['size']} B, modified {_fmt_time(info['mtime'])})")
+    if not changes["added"]:
+        print("  (none)")
+
+    print(f"\nMODIFIED ({len(changes['modified'])})")
+    for p in changes["modified"]:
+        o, n = old[p], new[p]
+        print(f"  ~ {p}")
+        print(f"      hash : {o['hash'][:16]}... -> {n['hash'][:16]}...")
+        print(f"      size : {o['size']} B -> {n['size']} B")
+        print(f"      time : {_fmt_time(o['mtime'])} -> {_fmt_time(n['mtime'])}")
+    if not changes["modified"]:
+        print("  (none)")
+
+    print(f"\nDELETED ({len(changes['deleted'])})")
+    for p in changes["deleted"]:
+        print(f"  - {p}")
+    if not changes["deleted"]:
+        print("  (none)")
+
+    total = sum(len(v) for v in changes.values())
+    print("\n" + "=" * 62)
+    print(f"Total changes: {total}" if total else "No changes detected.")
+    return total
+
+
+# ---------- command handlers ----------
+
+def cmd_hash(args):
+    snapshot = build_snapshot(args.folder, args.algorithm)
+    if snapshot is None:
+        return 1
+    print(f"Algorithm: {args.algorithm.upper()} | Folder: {args.folder}")
+    print("-" * 90)
+    for path, info in snapshot.items():
+        print(f"{path:<28} {info['hash']}")
+    print("-" * 90)
+    print(f"Total files: {len(snapshot)}")
+    return 0
+
+
+def cmd_baseline(args):
+    snapshot = build_snapshot(args.folder, args.algorithm)
+    if snapshot is None:
+        return 1
+    if save_baseline(snapshot, args.algorithm, args.baseline_file):
+        print(f"Baseline saved: {len(snapshot)} files "
+              f"({args.algorithm.upper()}) -> {args.baseline_file}")
+        return 0
+    return 1
+
+
+def cmd_check(args):
+    baseline = load_baseline(args.baseline_file)
+    if baseline is None:
+        return 1
+    algorithm = baseline["algorithm"]
+    new = build_snapshot(args.folder, algorithm)
+    if new is None:
+        return 1
+    print(f"Algorithm: {algorithm.upper()} | Folder: {args.folder} "
+          f"| Baseline: {baseline['created']}")
+    changes = compare_snapshots(baseline["files"], new)
+    total = print_report(changes, baseline["files"], new)
+    return 1 if total else 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="FileWatch - file integrity monitor"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p, with_baseline=False):
+        p.add_argument("folder", nargs="?", default="test_folder",
+                       help="Folder to monitor (default: test_folder)")
+        if with_baseline:
+            p.add_argument("-b", "--baseline-file", default=BASELINE_FILE,
+                           help=f"Baseline file (default: {BASELINE_FILE})")
+
+    p_hash = sub.add_parser("hash", help="Print hashes of all files")
+    add_common(p_hash)
+    p_hash.add_argument("-a", "--algorithm", choices=ALGORITHMS.keys(),
+                        default="sha256")
+    p_hash.set_defaults(func=cmd_hash)
+
+    p_base = sub.add_parser("baseline", help="Save a baseline snapshot")
+    add_common(p_base, with_baseline=True)
+    p_base.add_argument("-a", "--algorithm", choices=ALGORITHMS.keys(),
+                        default="sha256")
+    p_base.set_defaults(func=cmd_baseline)
+
+    p_check = sub.add_parser("check", help="Compare folder with the baseline")
+    add_common(p_check, with_baseline=True)
+    p_check.set_defaults(func=cmd_check)
+
+    return parser
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="FileWatch - file hashing for integrity checking"
-    )
-    parser.add_argument("folder", nargs="?", default="test_folder",
-                        help="Folder to hash (default: test_folder)")
-    parser.add_argument("-a", "--algorithm", choices=ALGORITHMS.keys(),
-                        default="sha256", help="Hash algorithm (default: sha256)")
-    parser.add_argument("--save", action="store_true",
-                        help=f"Save current hashes to {HASH_DB}")
-    parser.add_argument("--check", action="store_true",
-                        help=f"Compare current hashes with {HASH_DB}")
-    args = parser.parse_args()
-
-    print(f"Algorithm: {args.algorithm.upper()} | Folder: {args.folder}")
-    print("-" * 90)
-
-    if args.check:
-        saved = load_hashes()
-        if saved is None:
-            return 1
-        if saved["algorithm"] != args.algorithm:
-            print(f"[ERROR] Saved hashes use {saved['algorithm']}; "
-                  f"run with -a {saved['algorithm']}.", file=sys.stderr)
-            return 1
-        current = hash_folder(args.folder, args.algorithm)
-        return 1 if check_integrity(saved["hashes"], current) else 0
-
-    results = hash_folder(args.folder, args.algorithm)
-    print_hashes(results)
-    print("-" * 90)
-    print(f"Total files: {len(results)}")
-
-    if args.save and results:
-        if save_hashes(results, args.folder, args.algorithm):
-            print(f"Hashes saved to {HASH_DB}")
-    return 0
+    args = build_parser().parse_args()
+    return args.func(args)
 
 
 if __name__ == "__main__":

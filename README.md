@@ -1,7 +1,7 @@
-# FileWatch: File Integrity Monitor (Week 1)
+# FileWatch: File Integrity Monitor
 
-A Python tool that calculates SHA-256 hashes for files, stores them in a JSON
-file, and shows how a one-character change produces a completely different hash.
+A Python file integrity monitor. It saves a baseline of file hashes and later
+reports which files were **added**, **modified** or **deleted**.
 
 ## Legal and Ethical Note
 
@@ -9,40 +9,46 @@ Scanning or attacking systems you do not own or have written permission to test
 is illegal. This tool only monitors my own `test_folder`. Use it only on systems
 and folders you own or have explicit written permission to monitor.
 
-## What is a cryptographic hash?
-
-A hash function turns any input into a fixed-length "fingerprint". The same input
-always gives the same hash, but changing even a single bit gives a completely
-different result (the avalanche effect). This makes hashes ideal for detecting
-unauthorized file changes.
-
 ## Features
 
-- Reads files in 4096-byte chunks (low memory use, works on large files)
-- Opens files in binary mode (`rb`), so any file type is supported
-- Does not crash on missing folders or unreadable files
-- Saves hashes to `hashes.json` and compares them later (`--save`, `--check`)
-- Choose SHA-256 or SHA-1 with `-a`
+- SHA-256 hashing in 4096-byte chunks, binary mode (`rb`)
+- Walks folders including subfolders
+- Baseline saved to `baseline.json` using relative paths (works if the folder moves)
+- Separate reports for added, modified and deleted files
+- Records file size and modified time and shows them in the change report
+- Safe error handling for missing folders and unreadable files
+- SHA-256 or SHA-1 (`-a`); SHA-256 is preferred because SHA-1 has practical
+  collision attacks (SHAttered, 2017)
+- Automated tests with `pytest`
 
 ## Usage
 
 ```bash
-python3 setup_test_folder.py       # create test files
-python3 filewatch.py               # print SHA-256 hashes
-python3 filewatch.py --save        # save hashes to hashes.json
-python3 filewatch.py --check       # compare with saved hashes
-python3 filewatch.py -a sha1       # use SHA-1
+python3 setup_test_folder.py        # create test files
+python3 filewatch.py hash           # print hashes
+python3 filewatch.py baseline       # save baseline.json
+python3 filewatch.py check          # compare folder with the baseline
+python3 -m pytest -v                # run tests
 ```
 
-## Why SHA-256 instead of SHA-1?
+`check` exits with code 1 if changes are found and 0 if the folder is unchanged.
 
-SHA-1 is considered broken: practical collision attacks exist (the SHAttered
-attack, 2017), meaning two different files can have the same SHA-1 hash.
-SHA-256 has a 256-bit output and no known practical attacks, so it is preferred
-for integrity checking.
+## How it works
 
-## Verification
+1. `build_snapshot()` walks the folder and builds `{relative_path: hash, size, mtime}`.
+2. `baseline` saves that snapshot as JSON.
+3. `check` builds a new snapshot and compares the two using set operations on the paths:
+   - added = new paths - old paths
+   - deleted = old paths - new paths
+   - modified = paths in both whose hash differs
 
-Results were cross-checked with `sha256sum` (Linux) and
-`certutil -hashfile <file> SHA256` (Windows).
+## Demo
 
+![Baseline](screenshots/w2_1_baseline.png)
+![Changes detected](screenshots/w2_4_changes.png)
+![Tests](screenshots/w2_6_pytest.png)
+
+## Roadmap
+
+- Week 3: Continuous monitoring and alerts
+- Week 4: Integrity report and dashboard
